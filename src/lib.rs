@@ -19,5 +19,9 @@ extern crate alloc;
 
 mod connections;
 pub mod effects;
+mod outbox;
+pub mod wire;
 
-pub use connections::{Connections, LinkState, MidiEffect, MidiEvent, Notice, Update};
+pub use connections::{
+    Connections, LinkState, MidiEffect, MidiEvent, Notice, Paced, SendEffect, Update,
+};

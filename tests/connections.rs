@@ -1,14 +1,18 @@
 //! `Connections` in a minimal app: what it reports to the app, and sending.
 
+use core::time::Duration;
+
 use crux_core::{Command, Request, macros::effect, render::RenderOperation};
 use crux_midi::{
-    Connections, MidiEvent, Notice,
+    Connections, MidiEvent, Notice, Paced,
     effects::{
-        self, ConnectMidi, Connection, DisconnectMidi, ForgetDevice, MidiDevice, MidiDevices,
-        MidiError, OpenBluetoothSettings, ScanBluetooth, ScanEvent, SendMidi, StopBluetoothScan,
-        Transport, WatchDevices,
+        ConnectMidi, Connection, DisconnectMidi, ForgetDevice, MidiDevice, MidiDevices, MidiError,
+        MidiMessage, OpenBluetoothSettings, ScanBluetooth, ScanEvent, StopBluetoothScan,
+        TransmitMidi, Transport, WatchDevices,
     },
+    wire::{Wire, WireData, to_ump},
 };
+use crux_time::operation::{ClearTimer, NotifyAfter};
 
 #[effect]
 #[derive(Debug)]
@@ -21,16 +25,59 @@ enum Effect {
     ScanBluetooth(ScanBluetooth),
     StopBluetoothScan(StopBluetoothScan),
     OpenBluetoothSettings(OpenBluetoothSettings),
-    SendMidi(SendMidi),
+    TransmitMidi(TransmitMidi),
+    NotifyAfter(NotifyAfter),
+    ClearTimer(ClearTimer),
 }
 
 /// The app's events: here, only what `Connections` sends itself.
 #[derive(Debug)]
-struct Event(#[expect(dead_code, reason = "the tests drive `Connections` directly")] MidiEvent);
+#[expect(dead_code, reason = "the tests drive `Connections` directly")]
+enum Event {
+    Midi(MidiEvent),
+    Paced(Paced),
+}
 
 impl From<MidiEvent> for Event {
     fn from(event: MidiEvent) -> Self {
-        Self(event)
+        Self::Midi(event)
+    }
+}
+
+impl From<Paced> for Event {
+    fn from(paced: Paced) -> Self {
+        Self::Paced(paced)
+    }
+}
+
+/// Listed and connected.
+fn connected(midi: &mut Connections) {
+    let _request = listed(midi);
+    let _ = midi.update::<Effect, Event>(MidiEvent::Link {
+        device_id: "1".into(),
+        attempt: 1,
+        item: Connection::Connected,
+    });
+}
+
+/// What a command transmits, and whether it then waits out a gap.
+fn transmitted(mut command: Command<Effect, Event>) -> (Vec<WireData>, bool) {
+    let mut data = Vec::new();
+    let mut waits = false;
+    for effect in command.effects() {
+        match effect {
+            Effect::TransmitMidi(request) => data.push(request.operation.data),
+            Effect::NotifyAfter(_) => waits = true,
+            _ => {}
+        }
+    }
+    (data, waits)
+}
+
+fn keyed(value: u8) -> MidiMessage {
+    MidiMessage {
+        bytes: vec![0xB0, 7, value],
+        key: Some(vec![7]),
     }
 }
 
@@ -98,17 +145,82 @@ fn toggling_off_releases_the_device() {
 }
 
 #[test]
-fn sends_bytes_to_a_device() {
-    let mut command: Command<Effect, Event> = effects::send("1", vec![0xC0, 4]).build();
-    let Some(Effect::SendMidi(request)) = command.effects().next() else {
-        panic!("SendMidi");
-    };
+fn unpaced_messages_go_at_once() {
+    let mut midi = Connections::default();
+    connected(&mut midi);
+    let messages = [MidiMessage::from(vec![0xC0, 4]), keyed(100)];
+    let (data, waits) = transmitted(midi.send("1", messages));
     assert_eq!(
-        request.operation,
-        SendMidi {
+        data,
+        [
+            WireData::Midi1(vec![0xC0, 4]),
+            WireData::Midi1(vec![0xB0, 7, 100])
+        ]
+    );
+    assert!(!waits);
+    // Not to a device that isn't connected.
+    let (data, _) = transmitted(midi.send("2", [keyed(1)]));
+    assert_eq!(data, []);
+}
+
+#[test]
+fn paced_messages_go_one_a_gap_the_newest_for_a_key_kept() {
+    let mut midi = Connections::default();
+    midi.pace(Duration::from_millis(10));
+    connected(&mut midi);
+    let first = MidiMessage::from(vec![0xC0, 4]);
+    let (data, waits) = transmitted(midi.send("1", [first, keyed(1)]));
+    assert_eq!(data, [WireData::Midi1(vec![0xC0, 4])]);
+    assert!(waits, "then waits out the gap");
+    // Newer values while it waits: only the last goes.
+    let (data, _) = transmitted(midi.send("1", [keyed(2), keyed(3)]));
+    assert!(data.is_empty(), "still waiting");
+    let (data, waits) = transmitted(midi.paced(Paced("1".into())));
+    assert_eq!(data, [WireData::Midi1(vec![0xB0, 7, 3])]);
+    assert!(waits);
+    let (data, waits) = transmitted(midi.paced(Paced("1".into())));
+    assert!(data.is_empty() && !waits, "nothing left");
+}
+
+#[test]
+fn a_lost_link_drops_what_waits() {
+    let mut midi = Connections::default();
+    midi.pace(Duration::from_millis(10));
+    connected(&mut midi);
+    let _ = transmitted(midi.send("1", [keyed(1), MidiMessage::from(vec![0xC0, 4])]));
+    let _ = midi.update::<Effect, Event>(MidiEvent::Link {
+        device_id: "1".into(),
+        attempt: 1,
+        item: Connection::Lost,
+    });
+    let (data, _) = transmitted(midi.paced(Paced("1".into())));
+    assert_eq!(data, []);
+}
+
+#[test]
+fn a_ump_shell_sends_and_receives_packets() {
+    let mut midi = Connections::default();
+    midi.set_wire(Wire::Ump);
+    connected(&mut midi);
+    let sysex = vec![0xF0, 0x41, 0x10, 0x00, 0x00, 0x00, 0x3C, 0x12, 0xF7];
+    let (data, _) = transmitted(midi.send("1", [MidiMessage::from(sysex.clone())]));
+    assert_eq!(data, [WireData::Ump(to_ump(&sysex))]);
+    // Its packets back, in two deliveries: one SysEx.
+    let words = to_ump(&sysex);
+    let link = |item| MidiEvent::Link {
+        device_id: "1".into(),
+        attempt: 1,
+        item,
+    };
+    let update = midi.update::<Effect, Event>(link(Connection::Words(words[..2].to_vec())));
+    assert!(update.notices.is_empty(), "not whole yet");
+    let update = midi.update::<Effect, Event>(link(Connection::Words(words[2..].to_vec())));
+    assert_eq!(
+        update.notices,
+        [Notice::Bytes {
             device_id: "1".into(),
-            bytes: vec![0xC0, 4]
-        }
+            bytes: sysex
+        }]
     );
 }
 

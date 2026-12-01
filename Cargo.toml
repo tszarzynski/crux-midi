@@ -1,6 +1,6 @@
 [package]
 name = "crux-midi"
-version = "0.1.1"
+version = "0.2.0"
 description = "MIDI device effects and a connection manager for Crux apps: list, connect, reconnect, scan for Bluetooth LE MIDI, and send"
 edition = "2024"
 rust-version = "1.91"
@@ -21,12 +21,14 @@ unsafe_code = "forbid"
 [features]
 # On by default. Turn it off to build for an embedded target.
 default = ["std"]
-std = ["crux_core/std", "facet/std", "futures/std", "serde/std"]
+std = ["crux_core/std", "crux_time/std", "facet/std", "futures/std", "serde/std"]
 
 [dependencies]
 # Crux's no_std spike (redbadger/crux#627, branch spike/no-std), as the
 # apps using this crate pin it.
 crux_core = { git = "https://github.com/redbadger/crux", rev = "974d2a9fc093755929eefb6c030bfe318fdf770c", default-features = false, features = ["crux_macros"] }
+# Its timers pace sending, from the same pinned crux.
+crux_time = { git = "https://github.com/redbadger/crux", rev = "974d2a9fc093755929eefb6c030bfe318fdf770c", default-features = false }
 facet = { version = "=0.46.5", default-features = false, features = ["alloc"] }
 futures = { version = "0.3", default-features = false, features = ["alloc"] }
 serde = { version = "1.0.229", default-features = false, features = ["alloc", "derive"] }

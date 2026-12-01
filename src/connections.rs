@@ -7,11 +7,19 @@ use alloc::{
     vec::Vec,
 };
 
-use crux_core::{Command, Request, command::AbortHandle};
+use core::time::Duration;
 
-use crate::effects::{
-    self, ConnectMidi, Connection, DisconnectMidi, ForgetDevice, MidiDevice, MidiDevices,
-    MidiError, OpenBluetoothSettings, ScanBluetooth, ScanEvent, StopBluetoothScan, WatchDevices,
+use crux_core::{Command, Request, command::AbortHandle};
+use crux_time::{clock::Time, operation};
+
+use crate::{
+    effects::{
+        self, ConnectMidi, Connection, DisconnectMidi, ForgetDevice, MidiDevice, MidiDevices,
+        MidiError, MidiMessage, OpenBluetoothSettings, ScanBluetooth, ScanEvent, StopBluetoothScan,
+        TransmitMidi, WatchDevices,
+    },
+    outbox::Outbox,
+    wire::{Reassembler, Wire},
 };
 
 /// The effects [`Connections`] asks for. An app's `Effect` has them when it
@@ -168,6 +176,43 @@ pub struct Connections {
     /// Devices found by the current (or last) scan.
     found: Vec<MidiDevice>,
     status: Option<MidiError>,
+    /// What the shell speaks.
+    wire: Wire,
+    /// The time between messages to one device, if paced.
+    gap: Option<Duration>,
+    /// Each link's messages still to send.
+    outboxes: BTreeMap<String, Outbox>,
+    /// Links waiting out the gap after a message.
+    pacing: BTreeSet<String>,
+    /// Each link's `SysEx` arriving in packets.
+    reassemblers: BTreeMap<String, Reassembler>,
+}
+
+/// A link's gap after a message has passed: wrap it in an app event
+/// (`impl From<Paced> for Event`) and hand it to [`Connections::paced`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Paced(pub String);
+
+/// The effects [`Connections::send`] asks for: sending, and timers to pace
+/// it.
+pub trait SendEffect:
+    From<Request<TransmitMidi>>
+    + From<Request<operation::NotifyAfter>>
+    + From<Request<operation::ClearTimer>>
+    + Send
+    + Unpin
+    + 'static
+{
+}
+
+impl<T> SendEffect for T where
+    T: From<Request<TransmitMidi>>
+        + From<Request<operation::NotifyAfter>>
+        + From<Request<operation::ClearTimer>>
+        + Send
+        + Unpin
+        + 'static
+{
 }
 
 impl Connections {
@@ -420,6 +465,91 @@ impl Connections {
         command
     }
 
+    /// What the shell speaks: MIDI 1.0 bytes (the default) or UMP. Sends
+    /// are encoded for it, and its [`Connection::Words`] read back.
+    pub const fn set_wire(&mut self, wire: Wire) {
+        self.wire = wire;
+    }
+
+    /// Sends to each device at most one message every `gap`, for a device
+    /// that drops messages sent faster. Unpaced by default.
+    pub const fn pace(&mut self, gap: Duration) {
+        self.gap = Some(gap);
+    }
+
+    /// Sends these messages to `device_id` if it's connected: paced
+    /// ([`Connections::pace`]), queued, a newer message for a key replacing
+    /// one still waiting; otherwise all at once.
+    pub fn send<Effect, Event>(
+        &mut self,
+        device_id: &str,
+        messages: impl IntoIterator<Item = MidiMessage>,
+    ) -> Command<Effect, Event>
+    where
+        Effect: SendEffect,
+        Event: From<Paced> + Send + Unpin + 'static,
+    {
+        if !self.links.get(device_id).is_some_and(|link| link.connected) {
+            return Command::done();
+        }
+        let Some(_) = self.gap else {
+            let wire = self.wire;
+            return Command::all(messages.into_iter().map(|message| {
+                effects::transmit(device_id.to_string(), wire.encode(&message.bytes)).build()
+            }));
+        };
+        let outbox = self.outboxes.entry(device_id.to_string()).or_default();
+        for message in messages {
+            outbox.push(message);
+        }
+        self.next(device_id)
+    }
+
+    /// A link's gap has passed: its next message, if one waits.
+    pub fn paced<Effect, Event>(&mut self, Paced(device_id): Paced) -> Command<Effect, Event>
+    where
+        Effect: SendEffect,
+        Event: From<Paced> + Send + Unpin + 'static,
+    {
+        self.pacing.remove(&device_id);
+        self.next(&device_id)
+    }
+
+    /// Sends `device_id`'s next message, unless it's waiting out the gap,
+    /// then waits it out.
+    fn next<Effect, Event>(&mut self, device_id: &str) -> Command<Effect, Event>
+    where
+        Effect: SendEffect,
+        Event: From<Paced> + Send + Unpin + 'static,
+    {
+        let Some(gap) = self.gap else {
+            return Command::done();
+        };
+        if self.pacing.contains(device_id) {
+            return Command::done();
+        }
+        let Some(message) = self.outboxes.get_mut(device_id).and_then(Outbox::pop) else {
+            self.outboxes.remove(device_id);
+            return Command::done();
+        };
+        self.pacing.insert(device_id.to_string());
+        let transmit = effects::transmit(device_id.to_string(), self.wire.encode(&message.bytes));
+        let (timer, _) = Time::notify_after(gap);
+        let device_id = device_id.to_string();
+        Command::all([
+            transmit.build(),
+            timer.then_send(move |_| Event::from(Paced(device_id))),
+        ])
+    }
+
+    /// Forgets what a link had waiting, sending or arriving: it's gone. A
+    /// gap it's waiting out still ends, so a new link to the device keeps
+    /// the pace.
+    fn drop_link_state(&mut self, device_id: &str) {
+        self.outboxes.remove(device_id);
+        self.reassemblers.remove(device_id);
+    }
+
     /// Ends the connection to `device_id`, if there is one.
     fn close_link<Effect, Event>(
         &mut self,
@@ -434,6 +564,7 @@ impl Connections {
             return Command::done();
         };
         link.handle.abort();
+        self.drop_link_state(device_id);
         notices.push(Notice::Released(device_id.to_string()));
         effects::disconnect(device_id.to_string()).build()
     }
@@ -465,14 +596,30 @@ impl Connections {
                 notices: vec![Notice::Bytes { device_id, bytes }],
                 ..Update::unchanged()
             },
+            Connection::Words(words) => {
+                let bytes = self
+                    .reassemblers
+                    .entry(device_id.clone())
+                    .or_default()
+                    .push(&words);
+                if bytes.is_empty() {
+                    return Update::unchanged();
+                }
+                Update {
+                    notices: vec![Notice::Bytes { device_id, bytes }],
+                    ..Update::unchanged()
+                }
+            }
             Connection::Failed(error) => {
                 self.links.remove(&device_id);
+                self.drop_link_state(&device_id);
                 self.status = Some(error);
                 self.no_auto_connect.insert(device_id.clone());
                 Update::changed(Command::done(), vec![Notice::Released(device_id)])
             }
             Connection::Lost => {
                 self.links.remove(&device_id);
+                self.drop_link_state(&device_id);
                 // Still listed (out of range, say): try again. A device that
                 // was removed is connected when it comes back.
                 let command = Command::all(self.auto_connect());

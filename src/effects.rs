@@ -9,7 +9,7 @@
 //! | [`ScanBluetooth`]         | stream | [`ScanEvent`], per event     |
 //! | [`StopBluetoothScan`]     | notify |                              |
 //! | [`OpenBluetoothSettings`] | notify |                              |
-//! | [`SendMidi`]              | notify |                              |
+//! | [`TransmitMidi`]          | notify |                              |
 //!
 //! Crux streams can't be cancelled from the core's side, so ending one is a
 //! notification: [`DisconnectMidi`] ends a [`ConnectMidi`] stream and
@@ -23,6 +23,7 @@
 use alloc::{string::String, vec::Vec};
 use core::{fmt, future};
 
+use crate::wire::WireData;
 use crux_core::{
     Command, Request,
     command::{NotificationBuilder, StreamBuilder},
@@ -120,6 +121,10 @@ pub enum Connection {
     /// Raw MIDI 1.0 bytes, as the OS delivered them (several messages, or
     /// part of one).
     Bytes(Vec<u8>),
+    /// Raw Universal MIDI Packet words, as the OS delivered them (a shell
+    /// on [`Wire::Ump`](crate::wire::Wire::Ump)): turned into MIDI 1.0
+    /// bytes, a `SysEx` kept until its end.
+    Words(Vec<u32>),
     /// It never connected.
     Failed(MidiError),
     /// The link dropped after connecting.
@@ -204,16 +209,36 @@ pub struct StopBluetoothScan;
 #[operation(notify)]
 pub struct OpenBluetoothSettings;
 
-/// Send MIDI 1.0 bytes to a connected device, such as program changes for a
-/// keyboard's sound engine. The shell finds the device's output from the
-/// input [`WatchDevices`] listed.
+/// Send this to a connected device now, as it is.
+///
+/// One message, in the shell's [`Wire`](crate::wire::Wire). The shell
+/// finds the device's output
+/// from the input [`WatchDevices`] listed. [`crate::Connections::send`]
+/// queues, merges and paces messages and asks for this one at a time.
 #[derive(Operation, Facet, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[operation(notify)]
-pub struct SendMidi {
+pub struct TransmitMidi {
     /// The device, as [`WatchDevices`] lists it.
     pub device_id: String,
-    /// Whole messages, with status bytes (no running status).
+    /// The message.
+    pub data: WireData,
+}
+
+/// One whole MIDI message, and what it sets.
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct MidiMessage {
+    /// Its bytes, with its status byte (no running status).
     pub bytes: Vec<u8>,
+    /// What it sets, chosen by the app (a `SysEx` data set's address and
+    /// length, say): two with the same key set the same thing.
+    pub key: Option<Vec<u8>>,
+}
+
+impl From<Vec<u8>> for MidiMessage {
+    /// A message always sent.
+    fn from(bytes: Vec<u8>) -> Self {
+        Self { bytes, key: None }
+    }
 }
 
 /// Ends `stream` after the first item for which `is_final` holds, passing
@@ -322,18 +347,18 @@ where
     Command::notify_shell(OpenBluetoothSettings)
 }
 
-/// Sends [`SendMidi`].
+/// Sends [`TransmitMidi`]: this, now, to one device.
 #[must_use]
-pub fn send<Effect, Event>(
+pub fn transmit<Effect, Event>(
     device_id: impl Into<String>,
-    bytes: Vec<u8>,
+    data: WireData,
 ) -> NotificationBuilder<Effect, Event, impl Future<Output = ()>>
 where
-    Effect: From<Request<SendMidi>> + Send + 'static,
+    Effect: From<Request<TransmitMidi>> + Send + 'static,
     Event: Send + 'static,
 {
-    Command::notify_shell(SendMidi {
+    Command::notify_shell(TransmitMidi {
         device_id: device_id.into(),
-        bytes,
+        data,
     })
 }
